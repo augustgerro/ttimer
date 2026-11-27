@@ -1,0 +1,51 @@
+version: 2
+
+project_name: ttimer
+
+before:
+  hooks:
+    - go mod tidy
+
+builds:
+  - id: ttimer
+    main: ./cmd/ttimer
+    binary: ttimer
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - darwin
+      - linux
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w
+
+archives:
+  - id: default
+    format: tar.gz
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+
+brews:
+  - repository:
+      owner: augustgerro
+      name: homebrew-tap
+      token: "{{ .Env.TAP_GITHUB_TOKEN }}"
+    homepage: "https://github.com/augustgerro/ttimer"
+    description: "Visual interactive countdown timer and command timeout runner"
+    license: "MIT"
+    install: |
+      bin.install "ttimer"
+      bin.install_symlink "ttimer" => "t"
+    test: |
+      system "#{bin}/ttimer --help"
+
+checksum:
+  name_template: 'checksums.txt'
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - '^docs:'
+      - '^test:'
