@@ -21,6 +21,11 @@ builds:
     ldflags:
       - -s -w
 
+universal_binaries:
+  - id: ttimer-universal
+    replace: true
+    name_template: ttimer
+
 archives:
   - id: default
     format: tar.gz
