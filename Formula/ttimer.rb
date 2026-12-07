@@ -4,7 +4,7 @@ class Ttimer < Formula
   url "https://github.com/augustgerro/ttimer/archive/refs/tags/v0.1.0.tar.gz"
   sha256 "0000000000000000000000000000000000000000000000000000000000000000"
   license "MIT"
-  head "https://github.com/augustgerro/ttimer.git", branch: "main"
+  head "https://github.com/augustgerro/ttimer.git", branch: "master"
 
   depends_on "go" => :build
 
