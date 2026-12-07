@@ -1,0 +1,66 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Skip if release already exists
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "Release $GITHUB_REF_NAME already exists; skipping."
+            echo "SKIP_RELEASE=true" >> "$GITHUB_ENV"
+          fi
+
+      - uses: actions/setup-go@v5
+        if: env.SKIP_RELEASE != 'true'
+        with:
+          go-version-file: go.mod
+
+      - name: Run tests
+        if: env.SKIP_RELEASE != 'true'
+        run: go test ./...
+
+      - name: Build release archives
+        if: env.SKIP_RELEASE != 'true'
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          OUT="release-dist"
+          rm -rf "$OUT"
+          mkdir -p "$OUT/darwin" "$OUT/linux_amd64" "$OUT/linux_arm64"
+
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -ldflags="-s -w" -o "$OUT/ttimer_darwin_arm64" ./cmd/ttimer
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -ldflags="-s -w" -o "$OUT/ttimer_darwin_amd64" ./cmd/ttimer
+          lipo -create -output "$OUT/darwin/ttimer" "$OUT/ttimer_darwin_arm64" "$OUT/ttimer_darwin_amd64"
+
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o "$OUT/linux_amd64/ttimer" ./cmd/ttimer
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o "$OUT/linux_arm64/ttimer" ./cmd/ttimer
+
+          tar -C "$OUT/darwin" -czf "$OUT/ttimer_${VERSION}_darwin_all.tar.gz" ttimer
+          tar -C "$OUT/linux_amd64" -czf "$OUT/ttimer_${VERSION}_linux_amd64.tar.gz" ttimer
+          tar -C "$OUT/linux_arm64" -czf "$OUT/ttimer_${VERSION}_linux_arm64.tar.gz" ttimer
+
+          (cd "$OUT" && shasum -a 256 ttimer_${VERSION}_*.tar.gz > checksums.txt)
+
+      - name: Publish GitHub Release
+        if: env.SKIP_RELEASE != 'true'
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          gh release create "$GITHUB_REF_NAME" \
+            "release-dist/ttimer_${VERSION}_darwin_all.tar.gz" \
+            "release-dist/ttimer_${VERSION}_linux_amd64.tar.gz" \
+            "release-dist/ttimer_${VERSION}_linux_arm64.tar.gz" \
+            "release-dist/checksums.txt" \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes

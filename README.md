@@ -15,7 +15,7 @@ Fast, lightweight CLI timer and POSIX process `timeout` supervisor written in Go
 
 ### Via Homebrew (Recommended)
 ```bash
-brew tap augustgerro/tap
+brew tap augustgerro/ttimer https://github.com/augustgerro/ttimer.git
 brew install ttimer
 ```
 
