@@ -1,17 +1,22 @@
 package runner
 
 import (
-	"bytes"
+	"bufio"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/augustgerro/ttimer/internal/duration"
+	"github.com/augustgerro/ttimer/internal/ui"
 	"golang.org/x/sys/unix"
 	"golang.org/x/term"
 )
@@ -22,6 +27,42 @@ type Supervisor struct {
 	KillAfter time.Duration
 	Command   string
 	Args      []string
+	Pomo      bool
+	Goal      string
+}
+
+type outputTail struct {
+	mu   sync.Mutex
+	line string
+}
+
+var ansiStripRe = regexp.MustCompile(`\x1b\[[0-9;]*[A-Za-z]`)
+
+func (ot *outputTail) Set(raw string) {
+	clean := ansiStripRe.ReplaceAllString(raw, "")
+	clean = strings.Map(func(r rune) rune {
+		if r < 0x20 && r != '\t' {
+			return -1
+		}
+		return r
+	}, clean)
+	clean = strings.TrimSpace(clean)
+	if clean == "" {
+		return
+	}
+	runes := []rune(clean)
+	if len(runes) > 72 {
+		clean = string(runes[:71]) + "…"
+	}
+	ot.mu.Lock()
+	ot.line = clean
+	ot.mu.Unlock()
+}
+
+func (ot *outputTail) Get() string {
+	ot.mu.Lock()
+	defer ot.mu.Unlock()
+	return ot.line
 }
 
 // Run executes the command and manages the interactive timeout lifecycle.
@@ -39,33 +80,57 @@ func (s *Supervisor) Run() int {
 	}
 
 	cmd := exec.Command(s.Command, s.Args...)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
 
-	var oldTermState *term.State
+	var (
+		oldTermios *unix.Termios
+		outR       *os.File
+		outW       *os.File
+		tail       outputTail
+		readerDone chan struct{}
+	)
+
 	if isTTY {
 		// When interactive, route child stdin to /dev/null so child doesn't conflict
-		// with keyboard input for arrow keys/pause, and set raw mode on ttimer.
-		cmd.Stdin = nil // Go maps nil Stdin to /dev/null
+		// with keyboard input, and configure custom cbreak termios keeping ISIG enabled.
+		cmd.Stdin = nil
 		var err error
-		oldTermState, err = term.MakeRaw(stdinFd)
+		oldTermios, err = ui.EnterCBreakMode(stdinFd)
 		if err == nil {
 			defer func() {
-				_ = term.Restore(stdinFd, oldTermState)
+				_ = ui.RestoreTermios(stdinFd, oldTermios)
 			}()
+			if r, w, pipeErr := os.Pipe(); pipeErr == nil {
+				outR, outW = r, w
+				cmd.Stdout = outW
+				cmd.Stderr = outW
+			} else {
+				cmd.Stdout = os.Stdout
+				cmd.Stderr = os.Stderr
+			}
 		} else {
 			isTTY = false
+			cmd.Stdin = os.Stdin
+			cmd.Stdout = os.Stdout
+			cmd.Stderr = os.Stderr
 		}
 	} else {
 		cmd.Stdin = os.Stdin
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
 	}
 
 	lockAndSetPdeathsig(cmd)
 	defer unlockOSThread()
 
 	if err := cmd.Start(); err != nil {
-		if isTTY && oldTermState != nil {
-			_ = term.Restore(stdinFd, oldTermState)
+		if outW != nil {
+			_ = outW.Close()
+		}
+		if outR != nil {
+			_ = outR.Close()
+		}
+		if isTTY && oldTermios != nil {
+			_ = ui.RestoreTermios(stdinFd, oldTermios)
 		}
 		if _, statErr := os.Stat(s.Command); statErr == nil {
 			fmt.Fprintf(os.Stderr, "ttimer: failed to run command %q: %v\r\n", s.Command, err)
@@ -79,6 +144,30 @@ func (s *Supervisor) Run() int {
 		return 126
 	}
 
+	if outW != nil {
+		_ = outW.Close()
+	}
+	if outR != nil {
+		readerDone = make(chan struct{})
+		go func() {
+			defer close(readerDone)
+			scanner := bufio.NewScanner(outR)
+			scanner.Split(scanLinesOrCR)
+			buf := make([]byte, 0, 4096)
+			scanner.Buffer(buf, 64*1024)
+			for scanner.Scan() {
+				tail.Set(scanner.Text())
+			}
+		}()
+		defer func() {
+			_ = outR.Close()
+			select {
+			case <-readerDone:
+			case <-time.After(100 * time.Millisecond):
+			}
+		}()
+	}
+
 	childPid := cmd.Process.Pid
 
 	// Ignore terminal stop signals in supervisor
@@ -86,18 +175,66 @@ func (s *Supervisor) Run() int {
 
 	sigChan := make(chan os.Signal, 8)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
+	defer signal.Stop(sigChan)
 
-	budget := s.Timeout
-	maxCeiling := budget
-	if maxCeiling < 24*time.Hour {
-		maxCeiling = 24 * time.Hour
+	winchCh := make(chan os.Signal, 1)
+	if isTTY {
+		signal.Notify(winchCh, syscall.SIGWINCH)
+		defer signal.Stop(winchCh)
 	}
 
-	deadline := time.Now().Add(budget)
+	nowInit := time.Now()
+	var deadline time.Time
+	if s.Timeout > 0 {
+		deadline = nowInit.Add(s.Timeout)
+	}
+	runStart := nowInit
+	var elapsedAcc time.Duration
 	paused := false
-	var frozenRemaining time.Duration
+	var pausedAt time.Time
 
-	buf := make([]byte, 16)
+	remainingAt := func(now time.Time) time.Duration {
+		if s.Timeout <= 0 {
+			return 0
+		}
+		var rem time.Duration
+		if paused {
+			rem = deadline.Sub(pausedAt)
+		} else {
+			rem = deadline.Sub(now)
+		}
+		if rem < 0 {
+			return 0
+		}
+		return rem
+	}
+
+	elapsedAt := func(now time.Time) time.Duration {
+		if paused {
+			return elapsedAcc
+		}
+		end := now
+		if s.Timeout > 0 && end.After(deadline) {
+			end = deadline
+		}
+		d := end.Sub(runStart)
+		if d < 0 {
+			d = 0
+		}
+		return elapsedAcc + d
+	}
+
+	cfg := ui.LoadConfig(s.Pomo, s.Command)
+	var (
+		parser     ui.KeyParser
+		noteEditor ui.NoteEditor
+		notes      []string
+		showHelp   bool
+		region     ui.InlineRegion
+		loopTick   int
+	)
+
+	buf := make([]byte, 32)
 	pollFds := []unix.PollFd{
 		{Fd: int32(stdinFd), Events: unix.POLLIN},
 	}
@@ -118,47 +255,110 @@ func (s *Supervisor) Run() int {
 		}
 	}()
 
-	for {
-		now := time.Now()
-		var remaining time.Duration
+	cmdBase := filepath.Base(s.Command)
+	tag := cmdBase
+	if s.Goal != "" {
+		tag = cmdBase + " · " + s.Goal
+	}
 
-		if s.Timeout > 0 {
-			if paused {
-				remaining = frozenRemaining
-			} else {
-				remaining = deadline.Sub(now)
-				if remaining <= 0 && !timedOut {
-					timedOut = true
-					// Deadline expired: signal child process group
-					_ = unix.Kill(childPid, syscall.SIGTERM)
-					_ = unix.Kill(0, syscall.SIGTERM)
-					_ = unix.Kill(childPid, syscall.SIGCONT)
-					_ = unix.Kill(0, syscall.SIGCONT)
+	renderTTY := func(now time.Time) {
+		if !isTTY {
+			return
+		}
+		termW, termH := ui.TermSize(stdoutFd)
+		region.SetWidth(termW)
+		maxW := termW - 1
+		if maxW < 1 {
+			maxW = 1
+		}
+		maxH := termH - 1
+		if maxH < 1 {
+			maxH = 1
+		}
 
-					if s.KillAfter > 0 && !killArmed {
-						killArmed = true
-						killTimer = time.NewTimer(s.KillAfter)
-						killChan = killTimer.C
-					} else if s.KillAfter == 0 {
-						// Default 1s grace period before SIGKILL if process ignores SIGTERM
-						killArmed = true
-						killTimer = time.NewTimer(1500 * time.Millisecond)
-						killChan = killTimer.C
-					}
-				}
-			}
-
-			// Render inline progress bar if on TTY
-			if isTTY {
-				renderSupervisorBar(remaining, budget, paused, budget, s.Command)
+		lines := []string{
+			ui.RenderProgressLine(ui.LineOptions{
+				Config:     cfg,
+				Elapsed:    elapsedAt(now),
+				Remaining:  remainingAt(now),
+				Paused:     paused,
+				Tick:       loopTick / 2,
+				BarWidth:   ui.DefaultBarWidth,
+				MaxWidth:   maxW,
+				Tag:        tag,
+				TagPrefix:  "  ",
+				TagColor:   ui.ANSIGreen,
+				Indefinite: s.Timeout <= 0,
+			}),
+		}
+		if lastOut := tail.Get(); lastOut != "" {
+			prefix := cmdBase + " › "
+			if maxOut := maxW - ui.VisibleWidth(prefix); maxOut >= 6 {
+				preview := ui.TruncatePlain(lastOut, maxOut)
+				lines = append(lines, ui.ANSIDim+prefix+ui.ANSIReset+ui.ANSIMuted+preview+ui.ANSIReset)
 			}
 		}
+		if noteEditor.Active || len(notes) > 0 {
+			if nl := ui.RenderNoteLine(notes, noteEditor.Active, string(noteEditor.Draft)); nl != "" {
+				lines = append(lines, nl)
+			}
+		}
+		if showHelp {
+			lines = append(lines, ui.RenderHelpLine(cfg.PrimaryColor))
+		}
+		if len(lines) > maxH {
+			lines = lines[:maxH]
+		}
+		region.Render(os.Stdout, lines)
+	}
+
+	cleanupRegionOnExit := func() {
+		if !isTTY {
+			return
+		}
+		if len(notes) > 0 {
+			region.Finalize(os.Stdout, []string{ui.RenderNoteLine(notes, false, "")}, false)
+		} else {
+			region.Clear(os.Stdout)
+		}
+	}
+
+	for {
+		now := time.Now()
+		if s.Timeout > 0 && !paused {
+			rem := remainingAt(now)
+			if rem <= 0 && !timedOut {
+				timedOut = true
+				// Deadline expired: signal child process group
+				_ = unix.Kill(childPid, syscall.SIGTERM)
+				_ = unix.Kill(0, syscall.SIGTERM)
+				_ = unix.Kill(childPid, syscall.SIGCONT)
+				_ = unix.Kill(0, syscall.SIGCONT)
+
+				if s.KillAfter > 0 && !killArmed {
+					killArmed = true
+					killTimer = time.NewTimer(s.KillAfter)
+					killChan = killTimer.C
+				} else if s.KillAfter == 0 {
+					// Default 1.5s grace period before SIGKILL if process ignores SIGTERM
+					killArmed = true
+					killTimer = time.NewTimer(1500 * time.Millisecond)
+					killChan = killTimer.C
+				}
+			}
+		}
+
+		renderTTY(now)
+		loopTick++
 
 		select {
 		case sig := <-sigChan:
 			sysSig, ok := sig.(syscall.Signal)
 			if !ok {
 				continue
+			}
+			if isTTY {
+				region.Clear(os.Stdout)
 			}
 			signal.Ignore(sysSig)
 			_ = unix.Kill(childPid, sysSig)
@@ -167,6 +367,9 @@ func (s *Supervisor) Run() int {
 				_ = unix.Kill(childPid, syscall.SIGCONT)
 				_ = unix.Kill(0, syscall.SIGCONT)
 			}
+
+		case <-winchCh:
+			continue
 
 		case <-killChan:
 			_ = unix.Kill(childPid, syscall.SIGKILL)
@@ -178,9 +381,7 @@ func (s *Supervisor) Run() int {
 			rpid, err := syscall.Wait4(childPid, &ws, syscall.WNOHANG, nil)
 			if err != nil {
 				if errors.Is(err, syscall.ECHILD) {
-					if isTTY {
-						fmt.Print("\r\033[K\r\n")
-					}
+					cleanupRegionOnExit()
 					if timedOut {
 						return 124
 					}
@@ -189,10 +390,7 @@ func (s *Supervisor) Run() int {
 				continue
 			}
 			if rpid == childPid {
-				if isTTY {
-					// Clean up the progress bar line
-					fmt.Print("\r\033[K")
-				}
+				cleanupRegionOnExit()
 				if timedOut {
 					if ws.Signaled() && ws.Signal() == syscall.SIGKILL {
 						return 137
@@ -215,74 +413,78 @@ func (s *Supervisor) Run() int {
 				if pErr == nil && nEvents > 0 && (pollFds[0].Revents&unix.POLLIN) != 0 {
 					n, rErr := unix.Read(stdinFd, buf)
 					if rErr == nil && n > 0 {
-						input := buf[:n]
-
-						// 'q' or Ctrl+C
-						if bytes.Contains(input, []byte{'q'}) || bytes.Contains(input, []byte{0x03}) {
-							_ = unix.Kill(childPid, syscall.SIGTERM)
-							_ = unix.Kill(0, syscall.SIGTERM)
-							_ = unix.Kill(childPid, syscall.SIGCONT)
-							time.Sleep(200 * time.Millisecond)
-							_ = unix.Kill(childPid, syscall.SIGKILL)
-							fmt.Print("\r\033[K\r\n")
-							return 130
+						chunk := buf[:n]
+						if noteEditor.Active {
+							committed, done, cancelled := noteEditor.Feed(chunk)
+							if done && committed != "" {
+								notes = append(notes, committed)
+							}
+							if done || cancelled {
+								parser = ui.KeyParser{}
+							}
+							continue
 						}
 
-						// Space: pause / unpause child and timer
-						if bytes.Contains(input, []byte{' '}) {
-							if paused {
-								paused = false
-								deadline = time.Now().Add(frozenRemaining)
+						evNow := time.Now()
+						for _, ev := range parser.Feed(chunk) {
+							switch ev {
+							case ui.KeyQuit:
+								_ = unix.Kill(childPid, syscall.SIGTERM)
+								_ = unix.Kill(0, syscall.SIGTERM)
 								_ = unix.Kill(childPid, syscall.SIGCONT)
-							} else {
-								paused = true
-								frozenRemaining = deadline.Sub(time.Now())
-								if frozenRemaining < time.Second {
-									frozenRemaining = time.Second
+								time.Sleep(200 * time.Millisecond)
+								_ = unix.Kill(childPid, syscall.SIGKILL)
+								region.Finalize(os.Stdout, []string{ui.RenderStoppedLine()}, false)
+								return 130
+							case ui.KeyPause:
+								if paused {
+									if s.Timeout > 0 {
+										deadline = deadline.Add(evNow.Sub(pausedAt))
+									}
+									runStart = evNow
+									paused = false
+									pausedAt = time.Time{}
+									_ = unix.Kill(childPid, syscall.SIGCONT)
+								} else {
+									d := evNow.Sub(runStart)
+									if d > 0 {
+										elapsedAcc += d
+									}
+									paused = true
+									pausedAt = evNow
+									_ = unix.Kill(childPid, syscall.SIGSTOP)
 								}
-								_ = unix.Kill(childPid, syscall.SIGSTOP)
-							}
-							continue
-						}
-
-						// Reset ('r')
-						if bytes.Contains(input, []byte{'r'}) {
-							paused = false
-							budget = s.Timeout
-							deadline = time.Now().Add(budget)
-							_ = unix.Kill(childPid, syscall.SIGCONT)
-							continue
-						}
-
-						// Up arrow / '+' / 'k': increase timeout
-						if bytes.Contains(input, []byte("\x1b[A")) || bytes.Contains(input, []byte{'+'}) || bytes.Contains(input, []byte{'k'}) {
-							if paused {
-								frozenRemaining = duration.StepUp(frozenRemaining, budget, maxCeiling)
-								budget = max(budget, frozenRemaining)
-							} else {
-								curRem := max(time.Second, deadline.Sub(time.Now()))
-								newRem := duration.StepUp(curRem, budget, maxCeiling)
-								diff := newRem - curRem
-								budget += diff
-								deadline = deadline.Add(diff)
-							}
-							continue
-						}
-
-						// Down arrow / '-' / 'j': decrease timeout
-						if bytes.Contains(input, []byte("\x1b[B")) || bytes.Contains(input, []byte{'-'}) || bytes.Contains(input, []byte{'j'}) {
-							if paused {
-								frozenRemaining = duration.StepDown(frozenRemaining, budget)
-							} else {
-								curRem := max(time.Second, deadline.Sub(time.Now()))
-								newRem := duration.StepDown(curRem, budget)
-								diff := curRem - newRem
-								if budget > diff {
-									budget -= diff
+							case ui.KeyReset:
+								paused = false
+								pausedAt = time.Time{}
+								elapsedAcc = 0
+								runStart = evNow
+								if s.Timeout > 0 {
+									deadline = evNow.Add(s.Timeout)
 								}
-								deadline = deadline.Add(-diff)
+								_ = unix.Kill(childPid, syscall.SIGCONT)
+							case ui.KeyUp:
+								if s.Timeout > 0 {
+									rem := remainingAt(evNow)
+									tot := elapsedAt(evNow) + rem
+									deadline = deadline.Add(duration.DynamicStep(tot))
+								}
+							case ui.KeyDown:
+								if s.Timeout > 0 {
+									rem := remainingAt(evNow)
+									tot := elapsedAt(evNow) + rem
+									newRem := duration.StepDown(rem, tot)
+									ref := evNow
+									if paused {
+										ref = pausedAt
+									}
+									deadline = ref.Add(newRem)
+								}
+							case ui.KeyHelp:
+								showHelp = !showHelp
+							case ui.KeyLog:
+								noteEditor.Start()
 							}
-							continue
 						}
 					}
 				}
@@ -291,82 +493,17 @@ func (s *Supervisor) Run() int {
 	}
 }
 
-func renderSupervisorBar(remaining, total time.Duration, paused bool, budget time.Duration, cmdName string) {
-	if total <= 0 {
-		total = time.Second
+func scanLinesOrCR(data []byte, atEOF bool) (advance int, token []byte, err error) {
+	if atEOF && len(data) == 0 {
+		return 0, nil, nil
 	}
-	if remaining < 0 {
-		remaining = 0
-	}
-
-	ratio := float64(total-remaining) / float64(total)
-	if ratio < 0 {
-		ratio = 0
-	} else if ratio > 1 {
-		ratio = 1
-	}
-
-	pct := ratio * 100.0
-
-	const barWidth = 20
-	filled := int(ratio * float64(barWidth))
-	if filled > barWidth {
-		filled = barWidth
-	}
-	bar := make([]byte, barWidth)
-	for i := 0; i < barWidth; i++ {
-		if i < filled {
-			bar[i] = '='
-		} else if i == filled && filled < barWidth {
-			bar[i] = '>'
-		} else {
-			bar[i] = ' '
+	for i, b := range data {
+		if b == '\n' || b == '\r' {
+			return i + 1, data[:i], nil
 		}
 	}
-
-	step := duration.DynamicStep(budget)
-	stepStr := formatDurationCompact(step)
-	remStr := formatDurationHMS(remaining)
-	totStr := formatDurationHMS(total)
-
-	statusPrefix := ""
-	if paused {
-		statusPrefix = "[PAUSED] "
+	if atEOF {
+		return len(data), data, nil
 	}
-
-	// \r\033[K moves to start of line and clears to end, inline in the active window
-	fmt.Printf("\r\033[K%s[%s] %5.1f%% %s / %s (step: ±%s)",
-		statusPrefix, string(bar), pct, remStr, totStr, stepStr)
-}
-
-func formatDurationHMS(d time.Duration) string {
-	d = d.Round(time.Second)
-	totalSec := int(d.Seconds())
-	h := totalSec / 3600
-	m := (totalSec % 3600) / 60
-	s := totalSec % 60
-	if h > 0 {
-		return fmt.Sprintf("%02d:%02d:%02d", h, m, s)
-	}
-	return fmt.Sprintf("%02d:%02d", m, s)
-}
-
-func formatDurationCompact(d time.Duration) string {
-	if d >= 24*time.Hour {
-		return fmt.Sprintf("%dd", d/(24*time.Hour))
-	}
-	if d >= time.Hour {
-		return fmt.Sprintf("%dh", d/time.Hour)
-	}
-	if d >= time.Minute {
-		return fmt.Sprintf("%dm", d/time.Minute)
-	}
-	return fmt.Sprintf("%ds", d/time.Second)
-}
-
-func max(a, b time.Duration) time.Duration {
-	if a > b {
-		return a
-	}
-	return b
+	return 0, nil, nil
 }

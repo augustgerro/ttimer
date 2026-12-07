@@ -2,11 +2,19 @@ package runner_test
 
 import (
 	"bytes"
+	"errors"
+	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/augustgerro/ttimer/internal/ui"
+	"github.com/creack/pty"
+	"golang.org/x/sys/unix"
 )
 
 var binaryPath string
@@ -133,5 +141,256 @@ func TestKillLadder(t *testing.T) {
 	}
 	if !ws.Signaled() || ws.Signal() != syscall.SIGKILL {
 		t.Fatalf("expected WIFSIGNALED SIGKILL, got exit code %d (signaled: %v, sig: %v)", exitErr.ExitCode(), ws.Signaled(), ws.Signal())
+	}
+}
+
+func TestSupervisorPTYMouseScriptUI(t *testing.T) {
+	tmpDir := t.TempDir()
+	mockScript := filepath.Join(tmpDir, "mouser.sh")
+	scriptBody := "#!/bin/sh\necho 'keeping cursor active (tick 1)'\nsleep 30\n"
+	if err := os.WriteFile(mockScript, []byte(scriptBody), 0755); err != nil {
+		t.Fatalf("write mock mouser.sh: %v", err)
+	}
+
+	runCase := func(name string, sendByte byte, wantSubstr string) {
+		t.Run(name, func(t *testing.T) {
+			ptmx, tty, err := pty.Open()
+			if err != nil {
+				t.Fatalf("pty.Open: %v", err)
+			}
+			t.Cleanup(func() {
+				_ = tty.Close()
+				_ = ptmx.Close()
+			})
+
+			orig, err := ui.GetTermios(int(tty.Fd()))
+			if err != nil {
+				t.Fatalf("GetTermios: %v", err)
+			}
+
+			var (
+				mu       sync.Mutex
+				buf      bytes.Buffer
+				notifyCh = make(chan struct{}, 1)
+			)
+			go func() {
+				tmp := make([]byte, 1024)
+				for {
+					n, rErr := ptmx.Read(tmp)
+					if n > 0 {
+						mu.Lock()
+						buf.Write(tmp[:n])
+						mu.Unlock()
+						select {
+						case notifyCh <- struct{}{}:
+						default:
+						}
+					}
+					if rErr != nil {
+						return
+					}
+				}
+			}()
+
+			cmd := exec.Command(binaryPath, "30m", mockScript)
+			cmd.Env = append(os.Environ(), "TTIMER_ICON=mouse")
+			cmd.Stdin = tty
+			cmd.Stdout = tty
+			cmd.Stderr = tty
+			cmd.SysProcAttr = &syscall.SysProcAttr{
+				Setsid:  true,
+				Setctty: true,
+			}
+			if err := cmd.Start(); err != nil {
+				t.Fatalf("cmd.Start: %v", err)
+			}
+			t.Cleanup(func() {
+				if cmd.Process != nil && cmd.ProcessState == nil {
+					_ = cmd.Process.Kill()
+					_ = cmd.Wait()
+				}
+			})
+
+			deadline := time.Now().Add(4 * time.Second)
+			for {
+				mu.Lock()
+				out := buf.String()
+				mu.Unlock()
+				if strings.Contains(out, "mouser.sh") && strings.Contains(out, "keeping cursor active (tick 1)") {
+					break
+				}
+				rem := time.Until(deadline)
+				if rem <= 0 {
+					t.Fatalf("timeout waiting for supervised UI + preview; got %q", out)
+				}
+				select {
+				case <-notifyCh:
+				case <-time.After(rem):
+				}
+			}
+
+			active, err := ui.GetTermios(int(tty.Fd()))
+			if err != nil {
+				t.Fatalf("GetTermios active: %v", err)
+			}
+			if active.Lflag&unix.ICANON != 0 || active.Lflag&unix.ECHO != 0 || active.Lflag&unix.ISIG == 0 {
+				t.Fatalf("unexpected active Lflag=%#x (want ICANON=0 ECHO=0 ISIG=1)", active.Lflag)
+			}
+
+			if _, err := ptmx.Write([]byte{sendByte}); err != nil {
+				t.Fatalf("ptmx.Write: %v", err)
+			}
+
+			waitCh := make(chan error, 1)
+			go func() { waitCh <- cmd.Wait() }()
+			select {
+			case err := <-waitCh:
+				if sendByte == 'q' {
+					var exitErr *exec.ExitError
+					if !errors.As(err, &exitErr) || exitErr.ExitCode() != 130 {
+						t.Fatalf("expected exit 130 on q, got %v", err)
+					}
+				}
+			case <-time.After(4 * time.Second):
+				t.Fatalf("timeout waiting for supervisor exit")
+			}
+
+			after, err := ui.GetTermios(int(tty.Fd()))
+			if errors.Is(err, unix.ENOTTY) {
+				after, err = ui.GetTermios(int(ptmx.Fd()))
+			}
+			if err != nil {
+				t.Fatalf("GetTermios after: %v", err)
+			}
+			mask := uint64(unix.ICANON | unix.ECHO | unix.ISIG)
+			if (uint64(after.Lflag) & mask) != (uint64(orig.Lflag) & mask) {
+				t.Fatalf("termios not restored: got %#x, want %#x", after.Lflag, orig.Lflag)
+			}
+
+			if wantSubstr != "" {
+				time.Sleep(50 * time.Millisecond)
+				mu.Lock()
+				out := buf.String()
+				mu.Unlock()
+				if !strings.Contains(out, wantSubstr) {
+					t.Fatalf("expected %q in output, got %q", wantSubstr, out)
+				}
+			}
+		})
+	}
+
+	runCase("QuitKey", 'q', "stopped")
+	runCase("CtrlC", 0x03, "")
+}
+
+func TestSupervisorPTYNarrowWindowNoWrap(t *testing.T) {
+	tmpDir := t.TempDir()
+	mockScript := filepath.Join(tmpDir, "mouser.sh")
+	scriptBody := "#!/bin/sh\necho '/usr/local/bin/mouser.sh keeping cursor active for testing'\nsleep 30\n"
+	if err := os.WriteFile(mockScript, []byte(scriptBody), 0755); err != nil {
+		t.Fatalf("write mock mouser.sh: %v", err)
+	}
+
+	ptmx, tty, err := pty.Open()
+	if err != nil {
+		t.Fatalf("pty.Open: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = tty.Close()
+		_ = ptmx.Close()
+	})
+
+	if err := pty.Setsize(ptmx, &pty.Winsize{Rows: 24, Cols: 40}); err != nil {
+		t.Fatalf("pty.Setsize: %v", err)
+	}
+
+	var (
+		mu       sync.Mutex
+		buf      bytes.Buffer
+		notifyCh = make(chan struct{}, 1)
+	)
+	go func() {
+		tmp := make([]byte, 1024)
+		for {
+			n, rErr := ptmx.Read(tmp)
+			if n > 0 {
+				mu.Lock()
+				buf.Write(tmp[:n])
+				mu.Unlock()
+				select {
+				case notifyCh <- struct{}{}:
+				default:
+				}
+			}
+			if rErr != nil {
+				return
+			}
+		}
+	}()
+
+	cmd := exec.Command(binaryPath, "30m", mockScript)
+	cmd.Env = append(os.Environ(), "TTIMER_ICON=mouse")
+	cmd.Stdin = tty
+	cmd.Stdout = tty
+	cmd.Stderr = tty
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Setsid:  true,
+		Setctty: true,
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("cmd.Start: %v", err)
+	}
+	t.Cleanup(func() {
+		if cmd.Process != nil && cmd.ProcessState == nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+	})
+
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		mu.Lock()
+		out := buf.String()
+		mu.Unlock()
+		if strings.Contains(out, "🐭") && strings.Contains(out, "mouser.sh ›") {
+			break
+		}
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			t.Fatalf("timeout waiting for 🐭 and mouser.sh preview; got %q", out)
+		}
+		select {
+		case <-notifyCh:
+		case <-time.After(rem):
+		}
+	}
+
+	// Let a few redraw ticks happen at 40 cols
+	time.Sleep(350 * time.Millisecond)
+
+	_, _ = ptmx.Write([]byte{'q'})
+	waitCh := make(chan error, 1)
+	go func() { waitCh <- cmd.Wait() }()
+	select {
+	case <-waitCh:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timeout waiting for exit")
+	}
+
+	mu.Lock()
+	out := buf.String()
+	mu.Unlock()
+
+	// Every rendered frame segment between \r\x1b[K markers must fit within 39 visible columns.
+	for _, part := range strings.Split(out, "\r\x1b[K") {
+		if part == "" {
+			continue
+		}
+		// Strip trailing control sequences like \r\n or \x1b[1A
+		line := strings.Split(part, "\n")[0]
+		line = strings.TrimRight(line, "\r")
+		if vw := ui.VisibleWidth(line); vw > 39 {
+			t.Fatalf("line exceeded 39 cols in 40-col PTY (got %d): %q", vw, line)
+		}
 	}
 }
