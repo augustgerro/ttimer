@@ -40,12 +40,12 @@ jobs:
           rm -rf "$OUT"
           mkdir -p "$OUT/darwin" "$OUT/linux_amd64" "$OUT/linux_arm64"
 
-          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -ldflags="-s -w" -o "$OUT/ttimer_darwin_arm64" ./cmd/ttimer
-          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -ldflags="-s -w" -o "$OUT/ttimer_darwin_amd64" ./cmd/ttimer
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o "$OUT/ttimer_darwin_arm64" ./cmd/ttimer
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "$OUT/ttimer_darwin_amd64" ./cmd/ttimer
           lipo -create -output "$OUT/darwin/ttimer" "$OUT/ttimer_darwin_arm64" "$OUT/ttimer_darwin_amd64"
 
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o "$OUT/linux_amd64/ttimer" ./cmd/ttimer
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o "$OUT/linux_arm64/ttimer" ./cmd/ttimer
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "$OUT/linux_amd64/ttimer" ./cmd/ttimer
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o "$OUT/linux_arm64/ttimer" ./cmd/ttimer
 
           tar -C "$OUT/darwin" -czf "$OUT/ttimer_${VERSION}_darwin_all.tar.gz" ttimer
           tar -C "$OUT/linux_amd64" -czf "$OUT/ttimer_${VERSION}_linux_amd64.tar.gz" ttimer

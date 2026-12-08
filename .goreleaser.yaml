@@ -20,6 +20,8 @@ builds:
       - arm64
     ldflags:
       - -s -w
+    flags:
+      - -trimpath
 
 universal_binaries:
   - id: ttimer-universal

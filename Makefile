@@ -7,16 +7,16 @@ DIST_DIR := dist
 all: build
 
 build:
-	CGO_ENABLED=0 go build -ldflags="-s -w" -o $(BIN_NAME) ./cmd/ttimer
+	CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o $(BIN_NAME) ./cmd/ttimer
 
 build-all:
 	mkdir -p $(DIST_DIR)
 	# Darwin ARM64 (Apple Silicon) & AMD64 (Intel)
-	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -ldflags="-s -w" -o $(DIST_DIR)/$(BIN_NAME)_darwin_arm64 ./cmd/ttimer
-	CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -ldflags="-s -w" -o $(DIST_DIR)/$(BIN_NAME)_darwin_amd64 ./cmd/ttimer
+	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o $(DIST_DIR)/$(BIN_NAME)_darwin_arm64 ./cmd/ttimer
+	CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o $(DIST_DIR)/$(BIN_NAME)_darwin_amd64 ./cmd/ttimer
 	# Linux ARM64 & AMD64
-	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o $(DIST_DIR)/$(BIN_NAME)_linux_arm64 ./cmd/ttimer
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o $(DIST_DIR)/$(BIN_NAME)_linux_amd64 ./cmd/ttimer
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o $(DIST_DIR)/$(BIN_NAME)_linux_arm64 ./cmd/ttimer
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o $(DIST_DIR)/$(BIN_NAME)_linux_amd64 ./cmd/ttimer
 	@echo "All binaries built in $(DIST_DIR)/"
 
 build-universal: build-all

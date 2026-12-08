@@ -6,17 +6,17 @@ class Ttimer < Formula
 
   on_macos do
     url "https://github.com/augustgerro/ttimer/releases/download/v0.1.0/ttimer_0.1.0_darwin_all.tar.gz"
-    sha256 "050eb88fb343aadb3da56d75941e8fc6629188c4ea5bb4da49225825d86fd11c"
+    sha256 "1d00221ef2812b9bbfe5da42de488f6c7f5a5d05b129a860f5ab7646d0087335"
   end
 
   on_linux do
     on_arm do
       url "https://github.com/augustgerro/ttimer/releases/download/v0.1.0/ttimer_0.1.0_linux_arm64.tar.gz"
-      sha256 "c1baf7c29906bf23993a6f982560b9c5b6710b4dfd2585bbfca1c5cb827c3fbe"
+      sha256 "a601440b57053cef0e7adaa9c5df75c805f9af686b36f146acc933e4033d0861"
     end
     on_intel do
       url "https://github.com/augustgerro/ttimer/releases/download/v0.1.0/ttimer_0.1.0_linux_amd64.tar.gz"
-      sha256 "cfc967ef84fe54568f6a7c9e3e100a1368ab363475c89e6549f0da42e79728ea"
+      sha256 "0f53a80668204832e5836db482528c091e52281a805a672c019b4f635211b526"
     end
   end
 

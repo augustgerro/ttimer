@@ -3,6 +3,7 @@ package runner_test
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,12 +20,23 @@ import (
 
 var binaryPath string
 
-func init() {
-	// Pre-compile binary for out-of-process tests
-	dir, err := filepath.Abs("../../")
-	if err == nil {
-		binaryPath = filepath.Join(dir, "ttimer")
+func TestMain(m *testing.M) {
+	tmpDir, err := os.MkdirTemp("", "ttimer-runner-test-*")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to create temp dir: %v\n", err)
+		os.Exit(1)
 	}
+	bin := filepath.Join(tmpDir, "ttimer")
+	buildCmd := exec.Command("go", "build", "-o", bin, "../../cmd/ttimer")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		fmt.Fprintf(os.Stderr, "failed to build ttimer test binary: %v\n%s\n", err, string(out))
+		_ = os.RemoveAll(tmpDir)
+		os.Exit(1)
+	}
+	binaryPath = bin
+	code := m.Run()
+	_ = os.RemoveAll(tmpDir)
+	os.Exit(code)
 }
 
 func TestStdioInheritance(t *testing.T) {
